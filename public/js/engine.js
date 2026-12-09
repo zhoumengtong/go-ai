@@ -253,3 +253,213 @@ export function movesAfterUndo(game) {
   if (i < 0) return movesToStrings(game.moves);
   return movesToStrings(game.moves.slice(0, i));
 }
+
+export function score(game, deadStones = new Set()) {
+  const { size } = game;
+  const b = game.board.slice();
+  for (const coord of deadStones) {
+    const p = parseCoord(coord, size);
+    if (p) b[p.y * size + p.x] = EMPTY;
+  }
+  let blackStones = 0;
+  let whiteStones = 0;
+  for (let i = 0; i < b.length; i++) {
+    if (b[i] === BLACK) blackStones++;
+    else if (b[i] === WHITE) whiteStones++;
+  }
+  let blackTerritory = 0;
+  let whiteTerritory = 0;
+  let neutral = 0;
+  const seen = new Uint8Array(b.length);
+  for (let i = 0; i < b.length; i++) {
+    if (b[i] !== EMPTY || seen[i]) continue;
+    const region = [];
+    const stack = [i];
+    seen[i] = 1;
+    let touchesBlack = false;
+    let touchesWhite = false;
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      region.push(cur);
+      for (const n of neighborsOf(size, cur)) {
+        if (b[n] === EMPTY) {
+          if (!seen[n]) {
+            seen[n] = 1;
+            stack.push(n);
+          }
+        } else if (b[n] === BLACK) touchesBlack = true;
+        else if (b[n] === WHITE) touchesWhite = true;
+      }
+    }
+    if (touchesBlack && !touchesWhite) blackTerritory += region.length;
+    else if (touchesWhite && !touchesBlack) whiteTerritory += region.length;
+    else neutral += region.length;
+  }
+  const black = blackStones + blackTerritory;
+  const white = whiteStones + whiteTerritory;
+  const diff = black - white - game.komi;
+  const winner = diff > 0 ? 'b' : diff < 0 ? 'w' : null;
+  return {
+    black,
+    white,
+    blackStones,
+    whiteStones,
+    blackTerritory,
+    whiteTerritory,
+    neutral,
+    komi: game.komi,
+    diff,
+    winner,
+    summary: winner === null ? '和棋' : `${winner === 'b' ? '黑' : '白'}胜 ${Math.abs(diff)} 点`,
+  };
+}
+
+function chainsOf(board, size, color) {
+  const seen = new Uint8Array(board.length);
+  const chains = [];
+  for (let i = 0; i < board.length; i++) {
+    if (board[i] !== color || seen[i]) continue;
+    const g = groupAt(board, size, i);
+    for (const s of g.stones) seen[s] = 1;
+    chains.push({ start: i, stones: g.stones, liberties: new Set(g.liberties) });
+  }
+  return chains;
+}
+
+function regionsOf(board, size, color) {
+  const seen = new Uint8Array(board.length);
+  const regions = [];
+  for (let i = 0; i < board.length; i++) {
+    if (board[i] === color || seen[i]) continue;
+    const points = [];
+    const boundary = new Set();
+    const stack = [i];
+    seen[i] = 1;
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      points.push(cur);
+      for (const n of neighborsOf(size, cur)) {
+        if (board[n] === color) boundary.add(n);
+        else if (!seen[n]) {
+          seen[n] = 1;
+          stack.push(n);
+        }
+      }
+    }
+    regions.push({ points, empties: points.filter((p) => board[p] === EMPTY), boundary });
+  }
+  return regions;
+}
+
+/** Benson 算法：返回"无条件活棋"的棋子索引集合 */
+export function bensonAlive(board, size) {
+  const alive = new Set();
+  for (const color of [BLACK, WHITE]) {
+    const dead = new Uint8Array(board.length);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const work = board.slice();
+      for (let i = 0; i < work.length; i++) if (dead[i]) work[i] = EMPTY;
+      const chains = chainsOf(work, size, color);
+      const regions = regionsOf(work, size, color);
+      const chainByStone = new Map();
+      for (const c of chains) for (const s of c.stones) chainByStone.set(s, c);
+      for (const c of chains) {
+        let vital = 0;
+        for (const r of regions) {
+          if (![...r.boundary].every((p) => chainByStone.get(p) === c)) continue;
+          if (r.empties.length > 0 && r.empties.every((p) => c.liberties.has(p))) vital++;
+        }
+        if (vital < 2) {
+          for (const s of c.stones) dead[s] = 1;
+          changed = true;
+        }
+      }
+    }
+    for (let i = 0; i < board.length; i++) if (board[i] === color && !dead[i]) alive.add(i);
+  }
+  return alive;
+}
+
+const xyOf = (size, i) => ({ x: i % size, y: (i - (i % size)) / size });
+
+function attackerCandidates(board, size, group, attackerColor) {
+  const set = new Set(group.liberties);
+  for (const lib of group.liberties) {
+    for (const n of neighborsOf(size, lib)) {
+      if (board[n] !== attackerColor) continue;
+      for (const p of groupAt(board, size, n).liberties) set.add(p);
+    }
+  }
+  return [...set].filter((p) => board[p] === EMPTY).sort((a, b) => a - b).slice(0, 10);
+}
+
+function defenderCandidates(board, size, group) {
+  const opp = group.color === BLACK ? WHITE : BLACK;
+  const set = new Set(group.liberties);
+  for (const s of group.stones) {
+    for (const n of neighborsOf(size, s)) {
+      if (board[n] !== opp) continue;
+      for (const p of groupAt(board, size, n).liberties) set.add(p);
+    }
+  }
+  return [...set].filter((p) => board[p] === EMPTY).sort((a, b) => a - b).slice(0, 10);
+}
+
+/** 防守方选使本块气数最大的应手；没有能增加气数的应手则视为 pass（原盘面返回） */
+function bestDefense(board, size, start) {
+  const group = groupAt(board, size, start);
+  let best = board;
+  let bestLib = group.liberties.length;
+  for (const p of defenderCandidates(board, size, group)) {
+    const { x, y } = xyOf(size, p);
+    const placed = placeOnBoard(board, size, x, y, group.color);
+    if (!placed || placed.board[start] === EMPTY) continue;
+    const lib = groupAt(placed.board, size, start).liberties.length;
+    if (lib > bestLib) {
+      bestLib = lib;
+      best = placed.board;
+    }
+  }
+  return best;
+}
+
+/** 攻击方在 movesLeft 手内能否强制提掉 start 所在的块（不检查劫禁） */
+function killSearch(board, size, start, attackerColor, movesLeft) {
+  const group = groupAt(board, size, start);
+  if (group.liberties.length === 0) return true;
+  if (movesLeft === 0) return false;
+  for (const p of attackerCandidates(board, size, group, attackerColor)) {
+    const { x, y } = xyOf(size, p);
+    const placed = placeOnBoard(board, size, x, y, attackerColor);
+    if (!placed) continue;
+    if (placed.board[start] === EMPTY) return true;
+    const afterDefense = bestDefense(placed.board, size, start);
+    if (killSearch(afterDefense, size, start, attackerColor, movesLeft - 1)) return true;
+  }
+  return false;
+}
+
+export function autoDead(game) {
+  const { board, size } = game;
+  const dead = new Set();
+  const alive = bensonAlive(board, size);
+  const seen = new Uint8Array(board.length);
+  for (let i = 0; i < board.length; i++) {
+    if (board[i] === EMPTY || seen[i]) continue;
+    const group = groupAt(board, size, i);
+    for (const s of group.stones) seen[s] = 1;
+    if (alive.has(i)) continue;
+    const attacker = group.color === BLACK ? WHITE : BLACK;
+    const capturable = group.liberties.length === 0
+      || (group.liberties.length <= 12 && killSearch(board, size, i, attacker, 2));
+    if (capturable) {
+      for (const s of group.stones) {
+        const { x, y } = xyOf(size, s);
+        dead.add(formatCoord(x, y, size));
+      }
+    }
+  }
+  return dead;
+}
