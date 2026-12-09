@@ -1,0 +1,240 @@
+import http from 'node:http';
+import { readFileSync } from 'node:fs';
+import { readFile, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const DEFAULT_PORT = 8787;
+
+export const PRESETS = [
+  { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o' },
+  { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  { name: '阿里云百炼', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+  { name: '月之暗面', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
+  { name: '智谱', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-plus' },
+  { name: 'Ollama（本地）', baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5:7b' },
+];
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+};
+
+export function maskKey(key) {
+  if (!key) return '';
+  if (key.length <= 8) return '****';
+  return `${key.slice(0, 3)}****${key.slice(-4)}`;
+}
+
+export function chatUrl(baseUrl) {
+  const b = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(b)) throw new Error('baseUrl 必须以 http:// 或 https:// 开头');
+  return b.endsWith('/chat/completions') ? b : `${b}/chat/completions`;
+}
+
+function readConfigFile(configPath) {
+  try {
+    return JSON.parse(readFileSync(configPath, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function effectiveConfig(configPath) {
+  const file = readConfigFile(configPath);
+  return {
+    baseUrl: process.env.GO_AI_BASE_URL || file.baseUrl || '',
+    model: process.env.GO_AI_MODEL || file.model || '',
+    apiKey: process.env.GO_AI_API_KEY || file.apiKey || '',
+    timeoutMs: Number(process.env.GO_AI_TIMEOUT_MS || file.timeoutMs || 60000),
+  };
+}
+
+function publicConfig(cfg) {
+  return {
+    baseUrl: cfg.baseUrl,
+    model: cfg.model,
+    hasKey: Boolean(cfg.apiKey),
+    keyMask: maskKey(cfg.apiKey),
+    timeoutMs: cfg.timeoutMs,
+    presets: PRESETS,
+  };
+}
+
+async function saveConfig(configPath, patch) {
+  const next = { ...readConfigFile(configPath) };
+  if (typeof patch.baseUrl === 'string') next.baseUrl = patch.baseUrl.trim();
+  if (typeof patch.model === 'string') next.model = patch.model.trim();
+  if (patch.clearKey) delete next.apiKey;
+  else if (typeof patch.apiKey === 'string' && patch.apiKey.trim()) next.apiKey = patch.apiKey.trim();
+  if (patch.timeoutMs !== undefined) {
+    const t = Number(patch.timeoutMs);
+    if (Number.isFinite(t)) next.timeoutMs = Math.min(300000, Math.max(1000, Math.round(t)));
+  }
+  if (process.env.GO_AI_API_KEY) delete next.apiKey; // 环境变量优先，key 不落盘
+  await writeFile(configPath, JSON.stringify(next, null, 2), { mode: 0o600 });
+}
+
+export async function callLLM({ baseUrl, model, apiKey, messages, timeoutMs = 60000, fetchImpl = fetch }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(chatUrl(baseUrl), {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+      },
+      body: JSON.stringify({ model, messages, temperature: 0.3, max_tokens: 200, stream: false }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`LLM HTTP ${res.status}：${text.slice(0, 200)}`);
+    }
+    const data = await res.json();
+    const content = data?.choices?.[0]?.message?.content;
+    if (typeof content !== 'string') throw new Error('LLM 响应缺少 choices[0].message.content');
+    return content;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function readJson(req, limit = 1_000_000) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (chunk) => {
+      data += chunk;
+      if (data.length > limit) {
+        reject(new Error('请求体过大'));
+        req.destroy();
+      }
+    });
+    req.on('end', () => {
+      if (!data) return resolve({});
+      try {
+        resolve(JSON.parse(data));
+      } catch {
+        reject(new Error('请求体不是合法 JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function serveStatic(pathname, res) {
+  const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
+  const full = path.join(PUBLIC_DIR, rel);
+  if (full !== PUBLIC_DIR && !full.startsWith(PUBLIC_DIR + path.sep)) {
+    res.writeHead(403).end('Forbidden');
+    return;
+  }
+  try {
+    const buf = await readFile(full);
+    res.writeHead(200, {
+      'content-type': MIME[path.extname(full)] || 'application/octet-stream',
+      'cache-control': 'no-store',
+    });
+    res.end(buf);
+  } catch {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }).end('Not Found');
+  }
+}
+
+export function createServer({
+  configPath = path.join(ROOT, 'config.json'),
+  skillDir = path.join(ROOT, 'skill', 'go-player'),
+  fetchImpl = fetch,
+} = {}) {
+  return http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+
+      if (url.pathname === '/api/config' && req.method === 'GET') {
+        return sendJson(res, 200, publicConfig(effectiveConfig(configPath)));
+      }
+
+      if (url.pathname === '/api/config' && req.method === 'POST') {
+        const body = await readJson(req);
+        const b = String(body.baseUrl ?? '').trim();
+        if (b !== '' && !/^https?:\/\//i.test(b)) {
+          return sendJson(res, 400, { error: 'baseUrl 必须以 http:// 或 https:// 开头' });
+        }
+        await saveConfig(configPath, body);
+        return sendJson(res, 200, publicConfig(effectiveConfig(configPath)));
+      }
+
+      if (url.pathname === '/api/test' && req.method === 'POST') {
+        const body = await readJson(req);
+        const cfg = effectiveConfig(configPath);
+        const baseUrl = body.baseUrl || cfg.baseUrl;
+        const model = body.model || cfg.model;
+        const apiKey = body.apiKey || cfg.apiKey;
+        if (!baseUrl || !model) {
+          return sendJson(res, 400, { error: '请先填写 Base URL 与 Model' });
+        }
+        const started = Date.now();
+        try {
+          const content = await callLLM({
+            baseUrl,
+            model,
+            apiKey,
+            timeoutMs: cfg.timeoutMs,
+            fetchImpl,
+            messages: [{ role: 'user', content: '请只回复 OK' }],
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            latencyMs: Date.now() - started,
+            model,
+            sample: content.slice(0, 50),
+          });
+        } catch (err) {
+          return sendJson(res, 200, {
+            ok: false,
+            latencyMs: Date.now() - started,
+            model,
+            error: err.message,
+          });
+        }
+      }
+
+      if (req.method === 'GET' || req.method === 'HEAD') return await serveStatic(url.pathname, res);
+      return sendJson(res, 404, { error: 'Not Found' });
+    } catch (err) {
+      return sendJson(res, 500, { error: err.message || '服务器内部错误' });
+    }
+  });
+}
+
+function listenWithRetry(server, port, attemptsLeft = 10) {
+  server.once('error', (err) => {
+    if (err.code === 'EADDRINUSE' && attemptsLeft > 0) {
+      listenWithRetry(server, port + 1, attemptsLeft - 1);
+    } else {
+      console.error(`启动失败：${err.message}`);
+      process.exit(1);
+    }
+  });
+  server.listen(port, '127.0.0.1', () => {
+    console.log(`围棋对弈已启动：http://127.0.0.1:${server.address().port}`);
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  listenWithRetry(createServer(), Number(process.env.PORT || DEFAULT_PORT));
+}
