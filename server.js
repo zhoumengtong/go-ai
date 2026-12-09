@@ -3,6 +3,9 @@ import { readFileSync } from 'node:fs';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  replay, candidates, toAscii, koPoints, isLegal, parseCoord, formatCoord, isPassToken,
+} from './public/js/engine.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -155,6 +158,135 @@ async function serveStatic(pathname, res) {
   }
 }
 
+const MAX_ATTEMPTS = 3;
+const REASON_TEXT = {
+  out_of_range: '坐标不合法（列须为 A–T 且不含 I，行须为 1–19）',
+  occupied: '该点已有棋子',
+  suicide: '该点为禁入点（落子后自己无气且提不掉子）',
+  ko: '该点违反劫规则（会让盘面重现历史局面）',
+  not_your_turn: '还没轮到你',
+  game_over: '对局已终局',
+};
+
+const sideName = (c) => (c === 'b' ? '黑' : '白');
+
+export function buildUserMessage(game, cands) {
+  const aiColor = game.humanColor === 'b' ? 'w' : 'b';
+  const komiText = game.handicap > 0 ? `让 ${game.handicap} 子，黑不贴子` : `黑贴 ${game.komi}`;
+  const last = game.moves.at(-1);
+  const lastText = !last
+    ? '无'
+    : last.type === 'pass'
+      ? `${sideName(last.color)} 停一手`
+      : `${sideName(last.color)} ${last.coord}`;
+  const ko = koPoints(game);
+  const recent = game.moves.slice(-10)
+    .map((m) => `${m.color === 'b' ? 'B' : 'W'} ${m.type === 'pass' ? 'pass' : m.coord}`)
+    .join(' · ');
+  const candText = cands.length
+    ? cands.map((c, i) => `${i + 1}. ${c.coord}  评分 ${c.score.toFixed(1)}  ${c.reason}`).join('\n')
+    : '（无候选点）';
+  return [
+    toAscii(game),
+    '',
+    `手数 ${game.moves.length}｜你执${sideName(aiColor)}｜贴目 ${komiText}`,
+    `上一手 ${lastText}｜提子 黑 ${game.captures.b} / 白 ${game.captures.w}`,
+    `本手禁入点（劫）: ${ko.length ? ko.join('、') : '无'}`,
+    `最近着法: ${recent || '无'}`,
+    '',
+    '参考候选点（仅供参考，可采纳也可否决，也可下在任意合法点）:',
+    candText,
+    '',
+    '请只输出一个 JSON 对象：{"move":"<坐标或pass>","reason":"<不超过40字>"}',
+  ].join('\n');
+}
+
+export function buildMessages(game, cands, systemPrompt) {
+  return [
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: buildUserMessage(game, cands) },
+  ];
+}
+
+export function parseMove(text) {
+  if (typeof text !== 'string') return null;
+  let start = text.indexOf('{');
+  while (start !== -1) {
+    const end = text.indexOf('}', start);
+    if (end === -1) return null;
+    try {
+      const obj = JSON.parse(text.slice(start, end + 1));
+      if (obj && typeof obj === 'object' && obj.move !== undefined) {
+        return {
+          move: String(obj.move).trim(),
+          reason: typeof obj.reason === 'string' ? obj.reason.trim().slice(0, 60) : '',
+        };
+      }
+    } catch {
+      // 继续尝试下一个 '{'
+    }
+    start = text.indexOf('{', start + 1);
+  }
+  return null;
+}
+
+function validateAiMove(game, moveText) {
+  if (isPassToken(moveText)) return { ok: true, coord: 'pass' };
+  const p = parseCoord(moveText, game.size);
+  if (!p) return { ok: false, reasonText: REASON_TEXT.out_of_range };
+  const legal = isLegal(game, p.x, p.y);
+  if (!legal.ok) return { ok: false, reasonText: REASON_TEXT[legal.reason] || legal.reason };
+  return { ok: true, coord: formatCoord(p.x, p.y, game.size) };
+}
+
+export async function requestAiMove({ game, cfg, systemPrompt, fetchImpl = fetch, maxAttempts = MAX_ATTEMPTS }) {
+  const cands = candidates(game, 10);
+  const messages = buildMessages(game, cands, systemPrompt);
+  let lastError = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let content;
+    try {
+      content = await callLLM({ ...cfg, messages, fetchImpl });
+    } catch (err) {
+      return {
+        move: 'pass',
+        reason: '',
+        attempts: attempt,
+        autoPass: true,
+        error: `调用模型失败：${err.message}`,
+        candidates: cands,
+      };
+    }
+    const parsed = parseMove(content);
+    if (!parsed) {
+      lastError = `无法从回复中解析出 JSON：${content.slice(0, 120)}`;
+    } else {
+      const check = validateAiMove(game, parsed.move);
+      if (check.ok) {
+        return {
+          move: check.coord,
+          reason: parsed.reason,
+          attempts: attempt,
+          autoPass: false,
+          error: null,
+          candidates: cands,
+        };
+      }
+      lastError = `你上一步的落子 ${parsed.move} 非法：${check.reasonText}`;
+    }
+    messages.push({ role: 'assistant', content });
+    messages.push({ role: 'user', content: `${lastError}。请只输出修正后的 JSON。` });
+  }
+  return {
+    move: 'pass',
+    reason: '',
+    attempts: maxAttempts,
+    autoPass: true,
+    error: `连续 ${maxAttempts} 次未得到合法落子：${lastError}`,
+    candidates: cands,
+  };
+}
+
 export function createServer({
   configPath = path.join(ROOT, 'config.json'),
   skillDir = path.join(ROOT, 'skill', 'go-player'),
@@ -211,6 +343,32 @@ export function createServer({
             error: err.message,
           });
         }
+      }
+
+      if (url.pathname === '/api/ai-move' && req.method === 'POST') {
+        const body = await readJson(req);
+        let game;
+        try {
+          game = replay({
+            size: body.size ?? 19,
+            handicap: body.handicap ?? 0,
+            komi: body.komi,
+            humanColor: body.humanColor ?? 'b',
+            moves: Array.isArray(body.moves) ? body.moves : [],
+          });
+        } catch (err) {
+          return sendJson(res, 400, { error: `局面重放失败：${err.message}` });
+        }
+        if (game.over) return sendJson(res, 400, { error: '对局已终局' });
+        const aiColor = game.humanColor === 'b' ? 'w' : 'b';
+        if (game.turn !== aiColor) return sendJson(res, 400, { error: '还没轮到 AI' });
+        const cfg = effectiveConfig(configPath);
+        if (!cfg.baseUrl || !cfg.model) {
+          return sendJson(res, 400, { error: '尚未配置模型接口，请先在右侧面板填写 Base URL 与 Model' });
+        }
+        const systemPrompt = await loadSkillPrompt(skillDir);
+        const out = await requestAiMove({ game, cfg, systemPrompt, fetchImpl });
+        return sendJson(res, 200, out);
       }
 
       if (req.method === 'GET' || req.method === 'HEAD') return await serveStatic(url.pathname, res);
