@@ -134,3 +134,77 @@ export function play(game, x, y) {
   game.turn = game.turn === 'b' ? 'w' : 'b';
   return { ok: true, reason: null, captured: placed.captured.length };
 }
+
+export function cloneGame(game) {
+  return {
+    ...game,
+    board: game.board.slice(),
+    moves: game.moves.map((m) => ({ ...m })),
+    captures: { ...game.captures },
+    positionHashes: new Set(game.positionHashes),
+  };
+}
+
+export function legalMoves(game) {
+  const out = [];
+  if (game.over) return out;
+  for (let i = 0; i < game.board.length; i++) {
+    if (game.board[i] !== EMPTY) continue;
+    const x = i % game.size;
+    const y = (i - x) / game.size;
+    if (isLegal(game, x, y).ok) out.push({ x, y, coord: formatCoord(x, y, game.size) });
+  }
+  return out;
+}
+
+export function koPoints(game) {
+  const out = [];
+  if (game.over) return out;
+  const color = colorOf(game.turn);
+  for (let i = 0; i < game.board.length; i++) {
+    if (game.board[i] !== EMPTY) continue;
+    const x = i % game.size;
+    const y = (i - x) / game.size;
+    const placed = placeOnBoard(game.board, game.size, x, y, color);
+    if (placed && game.positionHashes.has(hashBoard(placed.board))) {
+      out.push(formatCoord(x, y, game.size));
+    }
+  }
+  return out;
+}
+
+export function pass(game) {
+  if (game.over) return { ok: false, reason: 'game_over' };
+  game.moves.push({ type: 'pass', x: null, y: null, coord: null, color: game.turn, captured: 0 });
+  if (game.moves.length >= 2 && game.moves.at(-2).type === 'pass') {
+    game.over = true;
+    game.endReason = 'double_pass';
+  }
+  game.turn = game.turn === 'b' ? 'w' : 'b';
+  return { ok: true, reason: null };
+}
+
+export function resign(game, color) {
+  if (game.over) return { ok: false, reason: 'game_over' };
+  game.over = true;
+  game.endReason = 'resign';
+  game.winner = color === 'b' ? 'w' : 'b';
+  return { ok: true, reason: null };
+}
+
+const PASS_TOKENS = new Set(['pass', '停一手', '虚着']);
+
+export function isPassToken(text) {
+  return typeof text === 'string' && PASS_TOKENS.has(text.trim().toLowerCase());
+}
+
+export function playCoord(game, text) {
+  if (game.over) return { ok: false, reason: 'game_over', captured: 0 };
+  if (isPassToken(text)) {
+    const r = pass(game);
+    return { ok: r.ok, reason: r.reason, captured: 0 };
+  }
+  const p = parseCoord(text, game.size);
+  if (!p) return { ok: false, reason: 'out_of_range', captured: 0 };
+  return play(game, p.x, p.y);
+}
