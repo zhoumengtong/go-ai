@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>围棋对弈</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header id="status">准备开始</header>
+  <main>
+    <section id="board-wrap">
+      <canvas id="board" width="800" height="800"></canvas>
+    </section>
+    <aside id="panel">
+      <section>
+        <h2>对局</h2>
+        <label>执子
+          <select id="human-color">
+            <option value="b">黑（先行）</option>
+            <option value="w">白</option>
+          </select>
+        </label>
+        <label>让子
+          <select id="handicap">
+            <option value="0">不让子</option>
+            <option value="2">2 子</option>
+            <option value="3">3 子</option>
+            <option value="4">4 子</option>
+            <option value="5">5 子</option>
+            <option value="6">6 子</option>
+            <option value="7">7 子</option>
+            <option value="8">8 子</option>
+            <option value="9">9 子</option>
+          </select>
+        </label>
+        <div class="row">
+          <button id="btn-new">新对局</button>
+          <button id="btn-undo">悔棋</button>
+          <button id="btn-pass">停一手</button>
+          <button id="btn-resign">认输</button>
+        </div>
+        <div class="row">
+          <button id="btn-retry" hidden>重试 AI 落子</button>
+          <button id="btn-skip" hidden>跳过本手</button>
+        </div>
+      </section>
+      <section>
+        <h2>对局日志</h2>
+        <ol id="log"></ol>
+      </section>
+    </aside>
+  </main>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
