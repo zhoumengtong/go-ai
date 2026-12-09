@@ -463,3 +463,130 @@ export function autoDead(game) {
   }
   return dead;
 }
+
+export function toAscii(game) {
+  const { board, size } = game;
+  const lines = ['   ' + COLS.slice(0, size).split('').join(' ')];
+  for (let y = 0; y < size; y++) {
+    const cells = [];
+    for (let x = 0; x < size; x++) {
+      const v = board[y * size + x];
+      cells.push(v === BLACK ? 'X' : v === WHITE ? 'O' : '.');
+    }
+    lines.push(`${String(size - y).padStart(2, ' ')} ${cells.join(' ')}`);
+  }
+  return lines.join('\n');
+}
+
+function positionValue(x, y, size) {
+  if (x === 9 && y === 9) return 3; // 天元
+  const starX = x === 3 || x === 15;
+  const starY = y === 3 || y === 15;
+  if (starX && starY) return 3; // 星位
+  const sanX = x === 2 || x === 16;
+  const sanY = y === 2 || y === 16;
+  if (sanX && sanY) return 2.5; // 三三
+  if ((sanX && starY) || (starX && sanY)) return 2.5; // 小目
+  const d = Math.min(x, y, size - 1 - x, size - 1 - y);
+  if (d <= 1) return 1; // 一、二路
+  return 0.5; // 中腹
+}
+
+function emptyRegionSizes(board, size) {
+  const sizes = new Int32Array(board.length);
+  const seen = new Uint8Array(board.length);
+  for (let i = 0; i < board.length; i++) {
+    if (board[i] !== EMPTY || seen[i]) continue;
+    const region = [];
+    const stack = [i];
+    seen[i] = 1;
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      region.push(cur);
+      for (const n of neighborsOf(size, cur)) {
+        if (board[n] === EMPTY && !seen[n]) {
+          seen[n] = 1;
+          stack.push(n);
+        }
+      }
+    }
+    for (const p of region) sizes[p] = region.length;
+  }
+  return sizes;
+}
+
+function nearestOwnDistance(board, size, x, y, color) {
+  let best = Infinity;
+  for (let i = 0; i < board.length; i++) {
+    if (board[i] !== color) continue;
+    const sx = i % size;
+    const sy = (i - sx) / size;
+    const d = Math.max(Math.abs(sx - x), Math.abs(sy - y));
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function reasonFor({ captured, rescue, atari, selfLib, bigArea, nearLast, posValue }) {
+  if (captured > 0) return `提掉 ${captured} 子`;
+  if (rescue) return '救回将死的己方棋子';
+  if (atari > 0) return `打吃对方 ${atari} 块`;
+  if (selfLib === 1) return '气紧，落子后只剩一气';
+  if (bigArea) return '占大场';
+  if (nearLast) return '局部应手';
+  if (posValue >= 2.5) return '占角/守角';
+  return '扩张';
+}
+
+export function candidates(game, n = 10) {
+  if (game.over) return [];
+  const { board, size } = game;
+  const color = colorOf(game.turn);
+  const opp = color === BLACK ? WHITE : BLACK;
+  const last = game.moves.findLast((m) => m.type === 'place');
+  const regionSizes = emptyRegionSizes(board, size);
+  const out = [];
+  for (const m of legalMoves(game)) {
+    const i = m.y * size + m.x;
+    const placed = placeOnBoard(board, size, m.x, m.y, color);
+    const captured = placed.captured.length;
+    const selfLib = placed.selfLiberties;
+
+    let rescue = 0;
+    for (const nb of neighborsOf(size, i)) {
+      if (board[nb] !== color) continue;
+      if (groupAt(board, size, nb).liberties.length <= 1 && selfLib >= 2) rescue = 1;
+    }
+
+    const atariGroups = new Set();
+    for (const nb of neighborsOf(size, i)) {
+      if (placed.board[nb] !== opp) continue;
+      const g = groupAt(placed.board, size, nb);
+      if (g.liberties.length === 1) atariGroups.add(Math.min(...g.stones));
+    }
+    const atari = atariGroups.size;
+
+    const posValue = positionValue(m.x, m.y, size);
+    const nearLast = last
+      ? Math.max(Math.abs(last.x - m.x), Math.abs(last.y - m.y)) <= 3
+      : false;
+    const bigArea = regionSizes[i] >= 20
+      && nearestOwnDistance(board, size, m.x, m.y, color) >= 4;
+
+    let score = 12 * captured + 10 * rescue + 8 * atari + 1.5 * Math.min(selfLib, 4);
+    if (selfLib === 1 && captured === 0) score -= 20;
+    score += posValue;
+    if (nearLast) score += 2;
+    if (bigArea) score += 3;
+
+    out.push({
+      coord: m.coord,
+      x: m.x,
+      y: m.y,
+      score,
+      reason: reasonFor({ captured, rescue, atari, selfLib, bigArea, nearLast, posValue }),
+    });
+  }
+  out.sort((a, b) => b.score - a.score || (a.coord < b.coord ? -1 : a.coord > b.coord ? 1 : 0));
+  return out.slice(0, n);
+}
