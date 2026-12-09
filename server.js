@@ -221,6 +221,38 @@ export function createServer({
   });
 }
 
+const SKILL_FILES = [
+  'SKILL.md',
+  'references/board-format.md',
+  'references/strategy.md',
+  'references/error-recovery.md',
+];
+const skillCache = new Map();
+
+function stripFrontmatter(text) {
+  if (!text.startsWith('---')) return text.trim();
+  const end = text.indexOf('\n---', 3);
+  return end === -1 ? text.trim() : text.slice(end + 4).trim();
+}
+
+export async function loadSkillPrompt(skillDir) {
+  const parts = [];
+  for (const rel of SKILL_FILES) {
+    const full = path.join(skillDir, rel);
+    const { mtimeMs } = await stat(full);
+    const cached = skillCache.get(full);
+    if (cached && cached.mtimeMs === mtimeMs) {
+      parts.push(cached.text);
+      continue;
+    }
+    const raw = await readFile(full, 'utf8');
+    const text = rel === 'SKILL.md' ? stripFrontmatter(raw) : raw.trim();
+    skillCache.set(full, { mtimeMs, text });
+    parts.push(text);
+  }
+  return parts.join('\n\n---\n\n');
+}
+
 function listenWithRetry(server, port, attemptsLeft = 10) {
   server.once('error', (err) => {
     if (err.code === 'EADDRINUSE' && attemptsLeft > 0) {
