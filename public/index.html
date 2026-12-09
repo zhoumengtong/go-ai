@@ -45,6 +45,38 @@
           <button id="btn-skip" hidden>跳过本手</button>
         </div>
       </section>
+      <section id="score-panel" hidden>
+        <h2>终局数子</h2>
+        <p>黑 <strong id="score-black">0</strong> ｜ 白 <strong id="score-white">0</strong></p>
+        <p id="score-detail" class="msg"></p>
+        <div class="row">
+          <button id="btn-redetect">重新自动判定</button>
+        </div>
+      </section>
+      <section>
+        <h2>AI 配置</h2>
+        <label>厂商预设
+          <select id="cfg-preset"></select>
+        </label>
+        <label>Base URL
+          <input id="cfg-base-url" type="text" placeholder="https://api.openai.com/v1">
+        </label>
+        <label>Model
+          <input id="cfg-model" type="text" placeholder="gpt-4o">
+        </label>
+        <label>API Key（只保存在本机服务端）
+          <input id="cfg-key" type="password" placeholder="sk-...">
+        </label>
+        <label>超时（毫秒）
+          <input id="cfg-timeout" type="number" min="1000" max="300000" value="60000">
+        </label>
+        <div class="row">
+          <button id="btn-save-cfg">保存</button>
+          <button id="btn-test-cfg">测试连接</button>
+          <button id="btn-clear-key">清除 Key</button>
+        </div>
+        <p id="cfg-msg" class="msg"></p>
+      </section>
       <section>
         <h2>对局日志</h2>
         <ol id="log"></ol>
