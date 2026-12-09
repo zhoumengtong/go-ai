@@ -99,6 +99,14 @@ export function createGame({ size = 19, handicap = 0, komi = DEFAULT_KOMI, human
     endReason: null,
     winner: null,
   };
+  if (handicap !== 0 && (handicap < 2 || handicap > 9)) {
+    throw new Error(`unsupported handicap: ${handicap}`);
+  }
+  if (handicap > 0) {
+    for (const p of handicapPoints(handicap)) board[p.y * size + p.x] = BLACK;
+    game.turn = 'w';
+    game.komi = 0;
+  }
   game.positionHashes.add(hashBoard(board));
   return game;
 }
@@ -207,4 +215,41 @@ export function playCoord(game, text) {
   const p = parseCoord(text, game.size);
   if (!p) return { ok: false, reason: 'out_of_range', captured: 0 };
   return play(game, p.x, p.y);
+}
+
+// 让子星位表（19 路，坐标按 [x, y] 记录）：四角星位、边星、天元
+const HANDICAP_TABLE = {
+  2: [[15, 3], [3, 15]],
+  3: [[15, 3], [3, 15], [15, 15]],
+  4: [[3, 3], [15, 3], [3, 15], [15, 15]],
+  5: [[3, 3], [15, 3], [3, 15], [15, 15], [9, 9]],
+  6: [[3, 3], [15, 3], [3, 15], [15, 15], [9, 3], [9, 15]],
+  7: [[3, 3], [15, 3], [3, 15], [15, 15], [9, 3], [9, 15], [9, 9]],
+  8: [[3, 3], [15, 3], [3, 15], [15, 15], [9, 3], [9, 15], [3, 9], [15, 9]],
+  9: [[3, 3], [15, 3], [3, 15], [15, 15], [9, 3], [9, 15], [3, 9], [15, 9], [9, 9]],
+};
+
+export function handicapPoints(n) {
+  return (HANDICAP_TABLE[n] || []).map(([x, y]) => ({ x, y }));
+}
+
+export function replay({ size = 19, handicap = 0, komi = DEFAULT_KOMI, humanColor = 'b', moves = [] } = {}) {
+  const game = createGame({ size, handicap, komi, humanColor });
+  for (const text of moves) {
+    const r = playCoord(game, text);
+    if (!r.ok) {
+      throw new Error(`illegal move "${text}" at index ${game.moves.length}: ${r.reason}`);
+    }
+  }
+  return game;
+}
+
+export function movesToStrings(moves) {
+  return moves.map((m) => (m.type === 'pass' ? 'pass' : m.coord));
+}
+
+export function movesAfterUndo(game) {
+  const i = game.moves.findLastIndex((m) => m.color === game.humanColor);
+  if (i < 0) return movesToStrings(game.moves);
+  return movesToStrings(game.moves.slice(0, i));
 }
